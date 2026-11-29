@@ -1,0 +1,7 @@
+/target/
+*.redb
+*.db
+*.parquet
+*.csv
+.DS_Store
+Thumbs.db
