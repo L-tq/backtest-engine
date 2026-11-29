@@ -420,9 +420,22 @@ textarea {
 .run-item-sub {
   display: flex;
   justify-content: space-between;
-  gap: 0.4rem;
-  font-size: 0.76rem;
+  align-items: baseline;
+  gap: 0.45rem;
+  font-size: 0.74rem;
   color: var(--ink-muted);
+}
+
+.run-item-strat {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-inline-size: 0;
+}
+
+.run-item-kpis {
+  white-space: nowrap;
+  flex: none;
 }
 
 .run-item-tags {
@@ -845,10 +858,10 @@ textarea {
 
 .data-table {
   inline-size: 100%;
-  min-inline-size: 640px;
+  min-inline-size: 620px;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 0.82rem;
+  font-size: 0.78rem;
 }
 
 .data-table thead {
@@ -860,7 +873,7 @@ textarea {
 
 .data-table th,
 .data-table td {
-  padding: 0.48rem 0.65rem;
+  padding: 0.42rem 0.5rem;
   border-block-end: 1px solid var(--border);
   text-align: left;
   white-space: nowrap;
@@ -880,10 +893,10 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 0.35rem;
+  gap: 0.28rem;
   inline-size: 100%;
-  min-block-size: 2rem;
-  padding: 0.48rem 0.65rem;
+  min-block-size: 1.95rem;
+  padding: 0.42rem 0.5rem;
   background: none;
   border: 0;
   font-weight: 600;

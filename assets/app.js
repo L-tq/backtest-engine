@@ -41,6 +41,8 @@
     const sign = v > 0 ? "+" : "";
     return `${sign}${(v * 100).toFixed(digits)}%`;
   };
+  const fmtUnsignedPct = (v, digits = 2) =>
+    v == null || !Number.isFinite(v) ? "—" : `${(v * 100).toFixed(digits)}%`;
   const fmtNum = (v, digits = 2) =>
     v == null || !Number.isFinite(v) ? "—" : Number(v).toFixed(digits);
   const fmtInt = (v) =>
@@ -444,10 +446,11 @@
       const sub = document.createElement("div");
       sub.className = "run-item-sub";
       const leftSub = document.createElement("span");
-      leftSub.textContent = `${run.metadata.strategy} | N=${run.config.target_positions}`;
+      leftSub.className = "run-item-strat";
+      leftSub.textContent = `${run.metadata.strategy} (N=${run.config.target_positions})`;
       const rightSub = document.createElement("span");
-      rightSub.className = "mono";
-      rightSub.textContent = `SR ${fmtNum(run.metrics.sharpe, 2)} | DD ${fmtPct(run.metrics.max_drawdown, 1)}`;
+      rightSub.className = "mono run-item-kpis";
+      rightSub.textContent = `SR ${fmtNum(run.metrics.sharpe, 2)} / DD ${fmtPct(run.metrics.max_drawdown, 1)}`;
       sub.append(leftSub, rightSub);
 
       btn.append(top, sub);
@@ -541,7 +544,7 @@
       },
       {
         label: "Ann. Volatility",
-        val: fmtPct(m.annualized_vol),
+        val: fmtUnsignedPct(m.annualized_vol),
         cls: "",
         sub: `Calmar ${fmtNum(m.calmar, 2)}`,
       },
@@ -553,7 +556,7 @@
       },
       {
         label: "Win Rate",
-        val: fmtPct(m.win_rate, 1),
+        val: fmtUnsignedPct(m.win_rate, 1),
         cls: "",
         sub: `PF ${m.profit_factor != null ? fmtNum(m.profit_factor, 2) : "∞"} | ${fmtNum(m.avg_holding_days, 1)}d avg`,
       },
@@ -726,12 +729,13 @@
       gridSvg += `<line x1="${pad.l}" y1="${zy.toFixed(1)}" x2="${W - pad.r}" y2="${zy.toFixed(1)}" stroke="${mutedColor}" stroke-width="1" stroke-dasharray="3 3" opacity="0.7"/>`;
     }
 
-    // X-axis labels
+    // X-axis labels (edge-anchored so first & last dates never clip)
     const xTicks = Math.min(6, curve.length - 1);
     for (let k = 0; k <= xTicks; k++) {
       const idx = Math.round((k / xTicks) * (curve.length - 1));
       const x = xAt(idx);
-      gridSvg += `<text x="${x.toFixed(1)}" y="${H - 6}" fill="${mutedColor}" font-size="11" font-family="var(--font-mono)" text-anchor="middle">${curve[idx].date.slice(0, 7)}</text>`;
+      const anchor = k === 0 ? "start" : k === xTicks ? "end" : "middle";
+      gridSvg += `<text x="${x.toFixed(1)}" y="${H - 6}" fill="${mutedColor}" font-size="11" font-family="var(--font-mono)" text-anchor="${anchor}">${curve[idx].date.slice(0, 7)}</text>`;
     }
 
     const eqPath = buildLinePath(curve.length, xAt, (i) => yAt(yVals[i]));
@@ -870,6 +874,7 @@
       (v) => `${Math.round(v)}`,
       gridColor,
       mutedColor,
+      true,
     );
 
     // Rank-IC bar chart if present
@@ -885,22 +890,22 @@
     }
   }
 
-  function renderDualSeriesMiniChart(frame, dates, series, fmtY, gridColor, mutedColor) {
+  function renderDualSeriesMiniChart(frame, dates, series, fmtY, gridColor, mutedColor, nonNegative = false) {
     const W = Math.max(frame.clientWidth || 420, 280);
     const H = 205;
-    const pad = { l: 48, r: 14, t: 16, b: 22 };
+    const pad = { l: 48, r: 16, t: 16, b: 22 };
     const plotW = W - pad.l - pad.r;
     const plotH = H - pad.t - pad.b;
 
     const all = series.flatMap((s) => s.values);
-    let yMin = Math.min(0, ...all);
+    let yMin = nonNegative ? 0 : Math.min(0, ...all);
     let yMax = Math.max(1, ...all);
     if (Math.abs(yMax - yMin) < 1e-6) {
-      yMin -= 1;
+      if (!nonNegative) yMin -= 1;
       yMax += 1;
     }
     const padY = (yMax - yMin) * 0.08;
-    yMin -= padY;
+    if (!nonNegative) yMin -= padY;
     yMax += padY;
 
     const xAt = (i) => pad.l + (i / (dates.length - 1)) * plotW;
@@ -919,7 +924,8 @@
     }
     for (const k of [0, 0.5, 1]) {
       const idx = Math.round(k * (dates.length - 1));
-      svg += `<text x="${xAt(idx).toFixed(1)}" y="${H - 5}" fill="${mutedColor}" font-size="10.5" font-family="var(--font-mono)" text-anchor="middle">${dates[idx].slice(0, 7)}</text>`;
+      const anchor = k === 0 ? "start" : k === 1 ? "end" : "middle";
+      svg += `<text x="${xAt(idx).toFixed(1)}" y="${H - 5}" fill="${mutedColor}" font-size="10.5" font-family="var(--font-mono)" text-anchor="${anchor}">${dates[idx].slice(0, 7)}</text>`;
     }
     for (const s of series) {
       const d = buildLinePath(s.values.length, xAt, (i) => yAt(s.values[i]));
@@ -965,7 +971,8 @@
     for (const k of [0, 0.5, 1]) {
       const idx = Math.round(k * (icSeries.length - 1));
       const x = pad.l + (idx / Math.max(1, icSeries.length - 1)) * plotW;
-      svg += `<text x="${x.toFixed(1)}" y="${H - 5}" fill="${mutedColor}" font-size="10.5" font-family="var(--font-mono)" text-anchor="middle">${icSeries[idx].date.slice(0, 7)}</text>`;
+      const anchor = k === 0 ? "start" : k === 1 ? "end" : "middle";
+      svg += `<text x="${x.toFixed(1)}" y="${H - 5}" fill="${mutedColor}" font-size="10.5" font-family="var(--font-mono)" text-anchor="${anchor}">${icSeries[idx].date.slice(0, 7)}</text>`;
     }
     frame.innerHTML = `<svg class="chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${svg}</svg>`;
   }
@@ -1250,7 +1257,8 @@
     const xTicks = Math.min(6, dates.length - 1);
     for (let k = 0; k <= xTicks; k++) {
       const idx = Math.round((k / Math.max(1, xTicks)) * (dates.length - 1));
-      svg += `<text x="${xAt(idx).toFixed(1)}" y="${H - 6}" fill="${mutedColor}" font-size="11" font-family="var(--font-mono)" text-anchor="middle">${dates[idx].slice(0, 7)}</text>`;
+      const anchor = k === 0 ? "start" : k === xTicks ? "end" : "middle";
+      svg += `<text x="${xAt(idx).toFixed(1)}" y="${H - 6}" fill="${mutedColor}" font-size="11" font-family="var(--font-mono)" text-anchor="${anchor}">${dates[idx].slice(0, 7)}</text>`;
     }
     for (const s of seriesList) {
       const d = buildNullablePath(s.values, xAt, yAt);
@@ -1275,9 +1283,9 @@
         <td class="num" data-value="${metrics.sharpe}">${fmtNum(metrics.sharpe, 2)}</td>
         <td class="num" data-value="${metrics.sortino}">${fmtNum(metrics.sortino, 2)}</td>
         <td class="num val-neg" data-value="${metrics.max_drawdown}">${fmtPct(metrics.max_drawdown)}</td>
-        <td class="num" data-value="${metrics.annualized_vol}">${fmtPct(metrics.annualized_vol)}</td>
+        <td class="num" data-value="${metrics.annualized_vol}">${fmtUnsignedPct(metrics.annualized_vol)}</td>
         <td class="num" data-value="${metrics.annualized_turnover}">${fmtNum(metrics.annualized_turnover, 2)}x</td>
-        <td class="num" data-value="${metrics.win_rate}">${fmtPct(metrics.win_rate, 1)}</td>
+        <td class="num" data-value="${metrics.win_rate}">${fmtUnsignedPct(metrics.win_rate, 1)}</td>
         <td class="num" data-value="${metrics.mean_rank_ic ?? ""}">${metrics.mean_rank_ic != null ? fmtNum(metrics.mean_rank_ic, 4) : "—"}</td>
       `;
       tbody.appendChild(tr);
