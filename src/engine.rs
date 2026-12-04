@@ -156,6 +156,7 @@ pub fn run_backtest(
     }
 
     let comm_rate = config.commission_rate();
+    let slip_rate = config.slippage_rate();
     let settle_lag = config.settlement.lag_days();
 
     let mut spendable_cash = config.initial_cash;
@@ -305,9 +306,12 @@ pub fn run_backtest(
             if let Some(q) = day_quotes.get(&sym) {
                 let pe = pending_exits.remove(&sym).unwrap();
                 let pos = positions.remove(&sym).unwrap();
+                // Constant adverse slippage: long exits sell below the close,
+                // short covers buy back above it.
+                let exit_px = slip_fill(q.close, slip_rate, pos.side == Side::Short);
                 let (cash_delta, notional, comm, trade) = close_position(
                     pos,
-                    q.close,
+                    exit_px,
                     date,
                     day_idx,
                     &pe.signal_date,
@@ -366,7 +370,11 @@ pub fn run_backtest(
                             if budget <= 1e-9 {
                                 break;
                             }
-                            let exec_px = day_quotes[&entry.symbol].close;
+                            // Constant adverse slippage: long entries buy above the close,
+                            // short entries sell below it. Positions are marked at the true
+                            // close, so the slippage cost surfaces as an immediate unrealized loss.
+                            let raw_close = day_quotes[&entry.symbol].close;
+                            let exec_px = slip_fill(raw_close, slip_rate, entry.side == Side::Long);
                             let (notional, commission, cash_required, collateral) = match entry.side
                             {
                                 Side::Long => {
@@ -400,7 +408,7 @@ pub fn run_backtest(
                                     shares,
                                     entry_price: exec_px,
                                     entry_commission: commission,
-                                    last_mark_price: exec_px,
+                                    last_mark_price: raw_close,
                                     collateral,
                                     cum_borrow_cost: 0.0,
                                 },
@@ -451,7 +459,8 @@ pub fn run_backtest(
                 // Immediate liquidation at current close when execution_lag == false.
                 for sym in breached_shorts {
                     if let Some(pos) = positions.remove(&sym) {
-                        let px = pos.last_mark_price;
+                        // Forced same-bar liquidation also pays adverse slippage on the cover.
+                        let px = slip_fill(pos.last_mark_price, slip_rate, pos.side == Side::Short);
                         let (cash_delta, notional, comm, trade) = close_position(
                             pos,
                             px,
@@ -760,6 +769,23 @@ fn enqueue_signals(
     }
 }
 
+/// Adverse constant-slippage fill price relative to the bar close.
+/// `buying == true`  -> acquiring shares (long entry / short cover): fill above close.
+/// `buying == false` -> disposing shares (long exit / short entry): fill below close.
+fn slip_fill(close: f64, slip: f64, buying: bool) -> f64 {
+    if !slip.is_finite() || slip <= 0.0 {
+        return close;
+    }
+    if buying {
+        close * (1.0 + slip)
+    } else {
+        close * (1.0 - slip)
+    }
+}
+
+/// Resolve the terminal exit price for a delisting. Delisting payouts are modeled
+/// settlements (fixed haircut or explicit `delist_return` payout), NOT market
+/// executions, so constant slippage is intentionally not applied here.
 fn resolve_delist_price(
     last_close: f64,
     bar_delist_return: Option<f64>,

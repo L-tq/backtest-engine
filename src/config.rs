@@ -104,6 +104,12 @@ pub struct BacktestConfig {
     pub settlement: Settlement,
     /// Per-side commission in basis points on traded notional (10 bps default).
     pub commission_bps: f64,
+    /// Constant per-side slippage in basis points applied adversely to every market fill:
+    /// long entries / short covers fill at `close * (1 + s)`, long exits / short entries fill
+    /// at `close * (1 - s)`. Delisting terminal payouts are modeled settlements, not market
+    /// executions, and are therefore not slipped (5 bp default).
+    #[serde(default = "default_slippage_bps")]
+    pub slippage_bps: f64,
     /// Isolated maintenance margin ratio per short position (0.30 default).
     pub maintenance_margin: f64,
     /// Fraction written off vs. last close on delisting when terminal payout is absent (1.00 = full write-off).
@@ -136,6 +142,7 @@ impl BacktestConfig {
             execution_lag: true,
             settlement: Settlement::T0,
             commission_bps: 10.0,
+            slippage_bps: default_slippage_bps(),
             maintenance_margin: 0.30,
             delist_haircut: 1.00,
             initial_cash: 1_000_000.0,
@@ -158,6 +165,12 @@ impl BacktestConfig {
             return Err(format!(
                 "commission_bps must be finite and >= 0, got {}",
                 self.commission_bps
+            ));
+        }
+        if !self.slippage_bps.is_finite() || self.slippage_bps < 0.0 {
+            return Err(format!(
+                "slippage_bps must be finite and >= 0, got {}",
+                self.slippage_bps
             ));
         }
         if !self.maintenance_margin.is_finite() || self.maintenance_margin < 0.0 {
@@ -208,4 +221,12 @@ impl BacktestConfig {
     pub fn commission_rate(&self) -> f64 {
         self.commission_bps / 10_000.0
     }
+
+    pub fn slippage_rate(&self) -> f64 {
+        self.slippage_bps / 10_000.0
+    }
+}
+
+fn default_slippage_bps() -> f64 {
+    5.0
 }

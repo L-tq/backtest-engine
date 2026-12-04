@@ -74,6 +74,7 @@ fn test_config_defaults_and_validation() {
     assert!(cfg.execution_lag);
     assert_eq!(cfg.settlement, Settlement::T0);
     assert!((cfg.commission_bps - 10.0).abs() < 1e-12);
+    assert!((cfg.slippage_bps - 5.0).abs() < 1e-12);
     assert!((cfg.maintenance_margin - 0.30).abs() < 1e-12);
     assert!((cfg.delist_haircut - 1.00).abs() < 1e-12);
     assert!(cfg.validate().is_ok());
@@ -111,6 +112,7 @@ fn test_execution_lag_entries_and_exits_and_all_or_nothing() {
     let mut cfg = BacktestConfig::new(1);
     cfg.initial_cash = 100_000.0;
     cfg.commission_bps = 10.0; // 0.1%
+    cfg.slippage_bps = 0.0; // Mechanics test: exact fill-price arithmetic, no slippage.
 
     let res = run_backtest(&cfg, meta("lag_test"), &bars, &signals, &[], &[]).unwrap();
     assert_eq!(res.trades.len(), 2, "must have exactly 1 entry + 1 exit");
@@ -177,6 +179,7 @@ fn test_equal_weight_entry_sizing_and_unfilled_slots_guards() {
     let mut cfg = BacktestConfig::new(4);
     cfg.initial_cash = 100_000.0;
     cfg.commission_bps = 0.0;
+    cfg.slippage_bps = 0.0; // Mechanics test: exact sizing arithmetic.
 
     let res = run_backtest(&cfg, meta("sizing_test"), &bars, &signals, &[], &[]).unwrap();
     assert_eq!(res.trades.len(), 4);
@@ -210,6 +213,7 @@ fn test_t0_settlement_recycles_exit_cash_same_day() {
     let mut cfg = BacktestConfig::new(1);
     cfg.initial_cash = 100_000.0;
     cfg.commission_bps = 0.0;
+    cfg.slippage_bps = 0.0; // Mechanics test: exact settlement arithmetic.
     cfg.settlement = Settlement::T0;
 
     let res = run_backtest(&cfg, meta("t0_settle"), &bars, &signals, &[], &[]).unwrap();
@@ -255,6 +259,7 @@ fn test_isolated_short_maintenance_margin_call() {
     let mut cfg = BacktestConfig::new(2);
     cfg.initial_cash = 100_000.0;
     cfg.commission_bps = 0.0;
+    cfg.slippage_bps = 0.0; // Mechanics test: exact margin-ratio arithmetic.
     cfg.maintenance_margin = 0.30;
     cfg.signal_mode = SignalMode::Events;
 
@@ -297,6 +302,7 @@ fn test_delist_haircut_default_full_writeoff_and_explicit_payout() {
     let mut cfg = BacktestConfig::new(2);
     cfg.initial_cash = 100_000.0;
     cfg.commission_bps = 0.0;
+    cfg.slippage_bps = 0.0; // Delist payouts are never slipped, but entries in this test are exact-arithmetic.
     cfg.delist_haircut = 1.00;
     cfg.signal_mode = SignalMode::Events;
 
@@ -319,6 +325,53 @@ fn test_delist_haircut_default_full_writeoff_and_explicit_payout() {
     let res_ma = run_backtest(&cfg, meta("delist_ma"), &bars_ma, &signals, &[], &[]).unwrap();
     assert_eq!(res_ma.metrics.delisting_events, 1);
     assert!((res_ma.metrics.final_equity - 112_500.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_constant_slippage_adverse_fills() {
+    // Default slippage_bps = 5 (0.05%): longs buy above the close and sell below it;
+    // shorts sell below the close and buy back above it. A pure round trip at constant
+    // prices must therefore lose ~2 * slippage. Delist payouts are NOT slipped.
+    let dates = ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"];
+    let bars: Vec<PriceBar> = dates.iter().map(|d| bar(d, "AAA", 110.0)).collect();
+    let signals = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-04", "AAA", SignalAction::Exit, 0.0),
+    ];
+
+    let mut cfg = BacktestConfig::new(1);
+    cfg.initial_cash = 100_000.0;
+    cfg.commission_bps = 0.0;
+    // slippage_bps intentionally left at the 5.0 default.
+
+    let res = run_backtest(&cfg, meta("slip_long"), &bars, &signals, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 2);
+    let enter = &res.trades[0];
+    let exit = &res.trades[1];
+    assert_eq!(enter.exec_date, "2024-01-03");
+    assert_eq!(exit.exec_date, "2024-01-05");
+    assert!((enter.price - 110.0 * (1.0 + 0.0005)).abs() < 1e-9, "long entry must fill above close");
+    assert!((exit.price - 110.0 * (1.0 - 0.0005)).abs() < 1e-9, "long exit must fill below close");
+    let expected_shares = 100_000.0 / (110.0 * (1.0 + 0.0005));
+    let expected_final = expected_shares * (110.0 * (1.0 - 0.0005));
+    assert!((res.metrics.final_equity - expected_final).abs() < 1e-6);
+    assert!(res.metrics.final_equity < 100_000.0, "constant-price round trip must lose the slippage spread");
+
+    // Short round trip at constant prices: entry sells below close, cover buys above close.
+    let bars_short: Vec<PriceBar> = dates.iter().map(|d| bar(d, "BBB", 50.0)).collect();
+    let signals_short = vec![
+        sig("2024-01-02", "BBB", SignalAction::Short, -1.0),
+        sig("2024-01-04", "BBB", SignalAction::Exit, 0.0),
+    ];
+    let res_short = run_backtest(&cfg, meta("slip_short"), &bars_short, &signals_short, &[], &[]).unwrap();
+    assert_eq!(res_short.trades.len(), 2);
+    let se = &res_short.trades[0];
+    let sx = &res_short.trades[1];
+    assert!((se.price - 50.0 * (1.0 - 0.0005)).abs() < 1e-9, "short entry must fill below close");
+    assert!((sx.price - 50.0 * (1.0 + 0.0005)).abs() < 1e-9, "short cover must fill above close");
+    assert!(res_short.metrics.final_equity < 100_000.0);
+    assert!((res_short.metrics.final_equity - res.metrics.final_equity).abs() < 1.0,
+        "long and short round trips pay the same ~2x-slippage drag at constant prices");
 }
 
 #[test]

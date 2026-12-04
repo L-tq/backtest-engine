@@ -48,6 +48,10 @@ enum Commands {
         /// Per-side commission in basis points on traded notional. Default: 10.
         #[arg(long, default_value_t = 10.0)]
         commission_bps: f64,
+        /// Constant per-side slippage in basis points applied adversely to market fills
+        /// (delisting payouts excluded). Default: 5.
+        #[arg(long, default_value_t = 5.0)]
+        slippage_bps: f64,
         /// Isolated maintenance margin per short position. Default: 0.30.
         #[arg(long, default_value_t = 0.30)]
         maintenance_margin: f64,
@@ -173,6 +177,7 @@ fn run_cli() -> Result<(), String> {
             execution_lag,
             settlement,
             commission_bps,
+            slippage_bps,
             maintenance_margin,
             delist_haircut,
             initial_cash,
@@ -198,6 +203,7 @@ fn run_cli() -> Result<(), String> {
             cfg.execution_lag = execution_lag;
             cfg.settlement = settlement;
             cfg.commission_bps = commission_bps;
+            cfg.slippage_bps = slippage_bps;
             cfg.maintenance_margin = maintenance_margin;
             cfg.delist_haircut = delist_haircut;
             cfg.initial_cash = initial_cash;
