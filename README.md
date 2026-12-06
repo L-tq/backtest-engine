@@ -24,11 +24,15 @@ A fast, standalone, strictly decoupled **Rust** portfolio backtest engine with a
 | `settlement` | `t+0` | Cash availability (`t+0`, `t+1`, `t+2`) |
 | `commission_bps` | `10` | Per side, on traded notional |
 | `maintenance_margin` | `0.30` | Per short position, isolated |
-| `delist_haircut` | `1.00` | Fraction written off vs. last close (`1.00` = full write-off) |
+| `delist_haircut` | `1.00` | Fraction written off vs. last close (`1.00` = full write-off). Fallback only: used when a delist bar carries no `delist_return` |
+| `entry_ttl_days` | `5` | Trading days an entry order for a symbol without a tradable bar stays queued before it expires unfilled (`0` = drop at once) |
 
 ## Generic Input Schemas (Parquet or CSV)
 
-- **`--bars`** (`date`, `symbol`, `close`, optional `is_delist_day`, optional `delist_return`)
+- **`--bars`** (`date`, `symbol`, `close`, optional `is_delist_day`, optional `delist_return`, optional `volume`, optional `borrow_rate_annual`)
+  - `delist_return`: terminal payout vs. the last close on the delist-day bar, used instead of `delist_haircut`. Settlement is symmetric: a short gains what a long loses.
+  - `volume`: a bar with `volume <= 0` is a halt / stale print. Nothing fills on it: entries wait for the next tradable bar (within `entry_ttl_days`), exits wait for the next tradable bar, the delisting settlement, or a newer instruction that cancels them, and the position is reported as a stale mark in the meantime.
+  - `borrow_rate_annual`: annualized short-borrow fee for that symbol from that bar on (e.g. `0.0125`). Bars without it are charged `short_borrow_rate`.
 - **`--signals`** (`date`, `symbol`, `side` or `action` in `long|short|exit|+1|-1|0`, optional `score`)
 - **`--market`** *(optional)* (`date`, optional `benchmark_close`, optional `rf_annual`)
 - **`--predictions`** *(optional)* (`date`, `symbol`, `score`, `forward_return`) — enables cross-sectional Spearman Rank-IC & quintile spread diagnostics

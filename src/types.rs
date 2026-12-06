@@ -38,6 +38,15 @@ pub struct PriceBar {
     pub is_delist_day: bool,
     #[serde(default)]
     pub delist_return: Option<f64>,
+    /// Traded volume for the bar. When supplied, a `0` (or non-finite) volume marks a halt /
+    /// stale print: no entry fills on it and exits wait for the next tradable bar. Absent column
+    /// = volume unknown, every bar with a positive close is treated as tradable.
+    #[serde(default)]
+    pub volume: Option<f64>,
+    /// Optional annualized short-borrow fee (e.g. 0.0125 = 1.25%/yr) effective for this symbol
+    /// from this bar onwards. Overrides `short_borrow_rate_annual` per name when present.
+    #[serde(default)]
+    pub borrow_rate_annual: Option<f64>,
 }
 
 /// Single signal observation on `date`.
@@ -129,6 +138,10 @@ pub struct EquityPoint {
     pub daily_borrow_cost: f64,
     pub daily_cash_interest: f64,
     pub daily_traded_notional: f64,
+    /// Open positions marked at a price older than the current bar (halted / no tradable bar).
+    /// Their unrealised P&L is stale, so NAV risk is understated while this is non-zero.
+    #[serde(default)]
+    pub stale_mark_positions: usize,
 }
 
 /// Position snapshot (end-of-backtest or daily).
@@ -148,6 +161,12 @@ pub struct PositionSnapshot {
     pub margin_ratio: Option<f64>,
     pub weight: f64,
     pub holding_days: u32,
+    /// Consecutive bars without a tradable quote (0 = marked at today's close).
+    #[serde(default)]
+    pub stale_mark_days: u32,
+    /// Annualized borrow fee currently applied to this short (None for longs).
+    #[serde(default)]
+    pub borrow_rate_annual: Option<f64>,
 }
 
 /// Calendar month performance cell.
@@ -198,6 +217,9 @@ pub struct SummaryMetrics {
     pub sortino: f64,
     pub calmar: f64,
     pub max_drawdown: f64,
+    /// Longest uninterrupted run of trading days spent below a prior equity high (an underwater
+    /// streak measured in trading days). It is NOT the peak-to-recovery length of the deepest
+    /// drawdown.
     pub max_drawdown_duration_days: usize,
     pub annualized_turnover: f64,
     pub total_commission: f64,
@@ -227,6 +249,14 @@ pub struct SummaryMetrics {
     pub mean_rank_ic: Option<f64>,
     pub ic_ir: Option<f64>,
     pub mean_quintile_spread: Option<f64>,
+    /// Entry fills that happened later than the bar after their signal because the symbol had
+    /// no tradable bar (halt) on the execution bar.
+    #[serde(default)]
+    pub deferred_entry_fills: usize,
+    /// Entry orders dropped unfilled: their symbol stayed untradable longer than
+    /// `entry_ttl_days`, or the latest book stopped wanting them.
+    #[serde(default)]
+    pub expired_entries: usize,
 }
 
 /// User-facing run metadata stored alongside backtest results.

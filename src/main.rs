@@ -24,7 +24,8 @@ struct Cli {
 enum Commands {
     /// Run a backtest from generic Parquet/CSV bars and signals, persisting results to redb.
     Run {
-        /// Path to bars table (Parquet or CSV: date, symbol, close, [is_delist_day, delist_return]).
+        /// Path to bars table (Parquet or CSV: date, symbol, close, [is_delist_day, delist_return,
+        /// volume, borrow_rate_annual]). A bar with volume <= 0 is a halt: nothing fills on it.
         #[arg(long)]
         bars: PathBuf,
         /// Path to signals table (Parquet or CSV: date, symbol, side/action, [score]).
@@ -64,9 +65,14 @@ enum Commands {
         /// Initial short collateral ratio (1.0 = full cash-backed). Default: 1.0.
         #[arg(long, default_value_t = 1.0)]
         short_initial_margin: f64,
-        /// Annualized short borrow rate (e.g. 0.01 = 1%/yr). Default: 0.0.
+        /// Annualized short borrow rate (e.g. 0.01 = 1%/yr) applied when a bar carries no
+        /// `borrow_rate_annual`. Default: 0.0.
         #[arg(long, default_value_t = 0.0)]
         short_borrow_rate: f64,
+        /// Trading days an entry order for a halted symbol is kept before it expires unfilled.
+        /// Default: 5. 0 drops such orders immediately.
+        #[arg(long, default_value_t = 5)]
+        entry_ttl_days: usize,
         /// Fallback annualized cash rate when market rf_annual is absent. Default: 0.0.
         #[arg(long, default_value_t = 0.0)]
         cash_rate: f64,
@@ -183,6 +189,7 @@ fn run_cli() -> Result<(), String> {
             initial_cash,
             short_initial_margin,
             short_borrow_rate,
+            entry_ttl_days,
             cash_rate,
             signal_mode,
             use_bar_delist_return,
@@ -209,6 +216,7 @@ fn run_cli() -> Result<(), String> {
             cfg.initial_cash = initial_cash;
             cfg.short_initial_margin = short_initial_margin;
             cfg.short_borrow_rate_annual = short_borrow_rate;
+            cfg.entry_ttl_days = entry_ttl_days;
             cfg.cash_rate_annual = cash_rate;
             cfg.signal_mode = signal_mode;
             cfg.use_bar_delist_return = use_bar_delist_return;
@@ -284,6 +292,10 @@ fn run_cli() -> Result<(), String> {
                 println!("Risk:          Vol {:.2}%, Sharpe {:.3}, Sortino {:.3}, MaxDD {:.2}%", m.annualized_vol * 100.0, m.sharpe, m.sortino, m.max_drawdown * 100.0);
                 println!("Activity:      {} fills ({} closed), Win {:.1}%, Turnover {:.2}x/yr, Delists {}, MarginCalls {}",
                     m.total_fills, m.closed_trades, m.win_rate * 100.0, m.annualized_turnover, m.delisting_events, m.margin_calls);
+                if m.deferred_entry_fills > 0 || m.expired_entries > 0 {
+                    println!("Order queue:  {} entries filled after a halt, {} expired unfilled",
+                        m.deferred_entry_fills, m.expired_entries);
+                }
                 if let Some(ic) = m.mean_rank_ic {
                     println!("Signal IC:     Mean Rank-IC {:+.4}, IC-IR {:.3}", ic, m.ic_ir.unwrap_or(0.0));
                 }

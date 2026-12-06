@@ -169,6 +169,8 @@ fn load_bars_parquet(path: &Path) -> Result<Vec<PriceBar>, String> {
             .ok_or_else(|| "bars parquet missing 'close'".to_string())?;
         let delist_col = find_col(&batch, &["is_delist_day", "delisted"]);
         let dret_col = find_col(&batch, &["delist_return"]);
+        let vol_col = find_col(&batch, &["volume"]);
+        let borrow_col = find_col(&batch, &["borrow_rate_annual", "borrow_rate"]);
 
         for r in 0..batch.num_rows() {
             let Some(date) = get_string_col(date_col, r)? else {
@@ -188,12 +190,22 @@ fn load_bars_parquet(path: &Path) -> Result<Vec<PriceBar>, String> {
                 Some(c) => get_f64_col(c, r)?,
                 None => None,
             };
+            let volume = match vol_col {
+                Some(c) => get_f64_col(c, r)?,
+                None => None,
+            };
+            let borrow_rate_annual = match borrow_col {
+                Some(c) => get_f64_col(c, r)?,
+                None => None,
+            };
             out.push(PriceBar {
                 date,
                 symbol,
                 close,
                 is_delist_day,
                 delist_return,
+                volume,
+                borrow_rate_annual,
             });
         }
     }
@@ -217,6 +229,8 @@ fn load_bars_csv(path: &Path) -> Result<Vec<PriceBar>, String> {
         idx_of(&["close", "closeadj"]).ok_or_else(|| "bars CSV missing 'close'".to_string())?;
     let i_delist = idx_of(&["is_delist_day", "delisted"]);
     let i_dret = idx_of(&["delist_return"]);
+    let i_vol = idx_of(&["volume"]);
+    let i_borrow = idx_of(&["borrow_rate_annual", "borrow_rate"]);
 
     let mut out = Vec::new();
     for rec_res in rdr.records() {
@@ -230,21 +244,27 @@ fn load_bars_csv(path: &Path) -> Result<Vec<PriceBar>, String> {
         let close: f64 = close_str
             .parse()
             .map_err(|e| format!("invalid close '{close_str}': {e}"))?;
+        let opt_f64 = |i: Option<usize>| -> Option<f64> {
+            i.and_then(|i| rec.get(i))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<f64>().ok())
+        };
         let is_delist_day = i_delist
             .and_then(|i| rec.get(i))
             .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "t" | "yes"))
             .unwrap_or(false);
-        let delist_return = i_dret
-            .and_then(|i| rec.get(i))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|s| s.parse::<f64>().ok());
+        let delist_return = opt_f64(i_dret);
+        let volume = opt_f64(i_vol);
+        let borrow_rate_annual = opt_f64(i_borrow);
         out.push(PriceBar {
             date,
             symbol,
             close,
             is_delist_day,
             delist_return,
+            volume,
+            borrow_rate_annual,
         });
     }
     Ok(out)

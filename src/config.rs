@@ -119,6 +119,8 @@ pub struct BacktestConfig {
     /// Initial isolated collateral fraction locked per short position (1.0 = full cash-backed, <=1x gross).
     pub short_initial_margin: f64,
     /// Annualized short-borrow fee charged daily on open short market value (e.g. 0.01 = 1%/yr).
+    /// A bars column `borrow_rate_annual` overrides it per symbol and date when present; this
+    /// value then only applies to shorts without a rate.
     pub short_borrow_rate_annual: f64,
     /// Fallback annualized cash rate on unallocated spendable cash when no daily `rf_annual` is supplied.
     pub cash_rate_annual: f64,
@@ -126,6 +128,12 @@ pub struct BacktestConfig {
     pub signal_mode: SignalMode,
     /// When input bars include an explicit `delist_return` payout, use it instead of `delist_haircut`.
     pub use_bar_delist_return: bool,
+    /// How many bars an entry order may stay open while its symbol is halted (no tradable bar).
+    /// The order is re-tried on each later bar while the latest book still wants the symbol and
+    /// is dropped afterwards. 0 disables retry (entries that cannot fill on the execution bar are
+    /// discarded). 5 = one weekly rebalance cycle (default).
+    #[serde(default = "default_entry_ttl_days")]
+    pub entry_ttl_days: usize,
     /// Whether to persist full daily position snapshots (can be large for long multi-decade runs).
     pub record_daily_positions: bool,
     /// Optional start date filter (inclusive, `YYYY-MM-DD`).
@@ -151,6 +159,7 @@ impl BacktestConfig {
             cash_rate_annual: 0.0,
             signal_mode: SignalMode::TargetBook,
             use_bar_delist_return: true,
+            entry_ttl_days: default_entry_ttl_days(),
             record_daily_positions: false,
             start_date: None,
             end_date: None,
@@ -229,4 +238,8 @@ impl BacktestConfig {
 
 fn default_slippage_bps() -> f64 {
     5.0
+}
+
+fn default_entry_ttl_days() -> usize {
+    5
 }

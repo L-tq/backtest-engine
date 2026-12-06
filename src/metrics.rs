@@ -95,6 +95,7 @@ pub fn compute_metrics(
     };
 
     let mut max_dd = 0.0_f64;
+    // Longest underwater streak (consecutive days below a prior high), in trading days.
     let mut max_dd_dur = 0_usize;
     let mut cur_dd_dur = 0_usize;
     for pt in equity_curve {
@@ -372,6 +373,9 @@ pub fn compute_metrics(
         mean_rank_ic,
         ic_ir,
         mean_quintile_spread,
+        // Filled in by the engine from its order state (not derivable from the trade blotter).
+        deferred_entry_fills: 0,
+        expired_entries: 0,
     };
 
     (summary, monthly_returns, annual_breakdown, ic_series)

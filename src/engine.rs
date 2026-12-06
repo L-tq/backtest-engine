@@ -5,7 +5,7 @@ use crate::types::{
     Side, SignalAction, SignalRow, TradeAction, TradeReason, TradeRecord,
 };
 use ahash::AHashMap;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 
 const TRADING_DAYS_PER_YEAR: f64 = 252.0;
 
@@ -22,6 +22,10 @@ struct OpenPosition {
     /// Isolated cash collateral locked for short positions (0.0 for longs).
     collateral: f64,
     cum_borrow_cost: f64,
+    /// Annualized borrow fee currently applied (per-symbol bar rate, else the config default).
+    borrow_rate_annual: f64,
+    /// Consecutive bars without a tradable quote; > 0 means `last_mark_price` is stale.
+    stale_bars: u32,
 }
 
 impl OpenPosition {
@@ -72,6 +76,8 @@ struct PendingEntry {
     side: Side,
     signal_date: String,
     score: f64,
+    /// Trading-day index of the signal; entries older than `entry_ttl_days` expire unfilled.
+    signal_day_idx: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +85,30 @@ struct BarQuote {
     close: f64,
     is_delist_day: bool,
     delist_return: Option<f64>,
+    volume: Option<f64>,
+    borrow_rate_annual: Option<f64>,
+}
+
+impl BarQuote {
+    /// A bar can only be executed on if the security actually traded. A non-positive close is
+    /// dropped at load time; a bar carrying `volume <= 0` is a halt / stale print and must not
+    /// fill an order at its carried-forward price. Bars without volume information are treated
+    /// as tradable (legacy behaviour).
+    fn is_tradable(&self) -> bool {
+        self.volume.map_or(true, |v| v > 0.0)
+    }
+}
+
+/// Drop a pending exit unless it is involuntary. A voluntary exit that could not execute because
+/// its symbol was halted is superseded as soon as the latest instruction wants the position again;
+/// a margin-call cover must always run.
+fn cancel_voluntary_exit(pending_exits: &mut BTreeMap<String, PendingExit>, symbol: &str) {
+    if pending_exits
+        .get(symbol)
+        .map_or(false, |pe| pe.reason != TradeReason::MarginCall)
+    {
+        pending_exits.remove(symbol);
+    }
 }
 
 /// Run an all-or-nothing long/short portfolio backtest.
@@ -95,10 +125,14 @@ pub fn run_backtest(
         return Err("bars input is empty".to_string());
     }
 
-    // Index bars by date and track each symbol's final observed date + last delist_return.
+    // Index bars by date and track each symbol's final observed date, last delist_return and
+    // latest per-symbol borrow rate.
     let mut bars_by_date: BTreeMap<String, AHashMap<String, BarQuote>> = BTreeMap::new();
     let mut last_date_by_symbol: AHashMap<String, String> = AHashMap::new();
     let mut last_delist_ret_by_symbol: AHashMap<String, f64> = AHashMap::new();
+    // Latest per-symbol borrow rate seen so far, advanced bar by bar so that a fee charged on a
+    // day only uses rates published on earlier bars (never the last rate of the whole file).
+    let mut latest_borrow_rate: AHashMap<String, f64> = AHashMap::new();
 
     for bar in bars {
         if !bar.close.is_finite() || bar.close <= 0.0 {
@@ -117,7 +151,10 @@ pub fn run_backtest(
         let quote = BarQuote {
             close: bar.close,
             is_delist_day: bar.is_delist_day,
-            delist_return: bar.delist_return.filter(|v| v.is_finite()),
+            // A terminal payout can never be below -100%.
+            delist_return: bar.delist_return.filter(|v| v.is_finite() && *v >= -1.0),
+            volume: bar.volume.filter(|v| v.is_finite()),
+            borrow_rate_annual: bar.borrow_rate_annual.filter(|v| v.is_finite() && *v >= 0.0),
         };
         let entry = last_date_by_symbol
             .entry(bar.symbol.clone())
@@ -165,7 +202,10 @@ pub fn run_backtest(
     let mut positions: BTreeMap<String, OpenPosition> = BTreeMap::new();
 
     let mut pending_exits: BTreeMap<String, PendingExit> = BTreeMap::new();
-    let mut pending_entries: Vec<PendingEntry> = Vec::new();
+    // At most one open entry order per symbol; the newest instruction replaces older ones.
+    let mut pending_entries: BTreeMap<String, PendingEntry> = BTreeMap::new();
+    let mut n_deferred_entry_fills = 0_usize;
+    let mut n_expired_entries = 0_usize;
 
     let mut trades: Vec<TradeRecord> = Vec::new();
     let mut next_trade_id: u64 = 1;
@@ -211,11 +251,13 @@ pub fn run_backtest(
                 spendable_cash += interest;
                 daily_cash_interest += interest;
             }
-            let daily_borrow_rate = config.short_borrow_rate_annual / TRADING_DAYS_PER_YEAR;
-            if daily_borrow_rate > 0.0 {
+            // Each short pays its own current rate: the per-symbol `borrow_rate_annual` of the
+            // latest bar that carried one, else the blanket config rate.
+            if config.short_borrow_rate_annual > 0.0 || !latest_borrow_rate.is_empty() {
                 for pos in positions.values_mut() {
                     if pos.side == Side::Short {
-                        let fee = pos.market_value() * daily_borrow_rate;
+                        let fee =
+                            pos.market_value() * pos.borrow_rate_annual / TRADING_DAYS_PER_YEAR;
                         pos.cum_borrow_cost += fee;
                         if pos.collateral >= fee {
                             pos.collateral -= fee;
@@ -233,8 +275,9 @@ pub fn run_backtest(
         // 2. If execution_lag == false, absorb today's signals BEFORE today's execution phase.
         if !config.execution_lag {
             if let Some(day_sigs) = signals_by_date.get(date) {
-                enqueue_signals(
+                n_expired_entries += enqueue_signals(
                     date,
+                    day_idx,
                     day_sigs,
                     config.signal_mode,
                     &positions,
@@ -304,6 +347,11 @@ pub fn run_backtest(
                 continue;
             }
             if let Some(q) = day_quotes.get(&sym) {
+                // No fill on a halted (zero-volume) bar: the exit waits for the next tradable
+                // bar, the delisting settlement, or a newer instruction that cancels it.
+                if !q.is_tradable() {
+                    continue;
+                }
                 let pe = pending_exits.remove(&sym).unwrap();
                 let pos = positions.remove(&sym).unwrap();
                 // Constant adverse slippage: long exits sell below the close,
@@ -330,36 +378,61 @@ pub fn run_backtest(
                 daily_traded_notional += notional;
                 trades.push(trade);
             }
-            // If symbol is temporarily halted (no bar today, future bars exist), keep exit pending.
+            // If the symbol has no bar today (temporarily halted, future bars exist), keep the
+            // exit pending.
         }
 
         // 5. Execute scheduled full entries (all-or-nothing, equal-weight entry sizing).
         //    Formula: size_i = spendable_cash / unfilled_slots
         //    Guard against unfilled_slots == 0 or spendable_cash <= 0.
-        let batch_entries = std::mem::take(&mut pending_entries);
+        //    An order for a symbol without a tradable bar today (halt / zero-volume print) cannot
+        //    fill: it stays queued, is retried on later bars while no newer book has dropped it,
+        //    and expires unfilled `entry_ttl_days` trading days after its signal (0 = drop at
+        //    once, the legacy behaviour).
+        let mut batch_entries: Vec<PendingEntry> = Vec::new();
+        {
+            let executable: Vec<String> = pending_entries
+                .iter()
+                .filter(|(sym, _)| {
+                    day_quotes
+                        .get(*sym)
+                        .map_or(false, |q| q.is_tradable() && !q.is_delist_day)
+                })
+                .map(|(sym, _)| sym.clone())
+                .collect();
+            for sym in executable {
+                if let Some(e) = pending_entries.remove(&sym) {
+                    batch_entries.push(e);
+                }
+            }
+        }
+        let expired: Vec<String> = pending_entries
+            .iter()
+            .filter(|(_, e)| {
+                config.entry_ttl_days == 0
+                    || day_idx.saturating_sub(e.signal_day_idx) > config.entry_ttl_days
+            })
+            .map(|(sym, _)| sym.clone())
+            .collect();
+        for sym in expired {
+            pending_entries.remove(&sym);
+            n_expired_entries += 1;
+        }
         if !batch_entries.is_empty() {
             let unfilled_slots = config.target_positions.saturating_sub(positions.len());
             if unfilled_slots > 0 && spendable_cash > 0.0 {
+                // Slot priority goes to the highest |score|; one order per symbol is guaranteed
+                // by the pending map.
                 let mut candidates: Vec<PendingEntry> = batch_entries
                     .into_iter()
-                    .filter(|e| {
-                        !positions.contains_key(&e.symbol)
-                            && day_quotes
-                                .get(&e.symbol)
-                                .map(|q| !q.is_delist_day && q.close > 0.0 && q.close.is_finite())
-                                .unwrap_or(false)
-                    })
+                    .filter(|e| !positions.contains_key(&e.symbol))
                     .collect();
-
-                // Deduplicate by symbol (keep highest |score|).
                 candidates.sort_by(|a, b| {
                     b.score
                         .abs()
                         .total_cmp(&a.score.abs())
                         .then_with(|| a.symbol.cmp(&b.symbol))
                 });
-                let mut seen = BTreeSet::new();
-                candidates.retain(|e| seen.insert(e.symbol.clone()));
                 candidates.truncate(unfilled_slots);
 
                 if !candidates.is_empty() {
@@ -397,6 +470,11 @@ pub fn run_backtest(
                             spendable_cash = (spendable_cash - cash_required).max(0.0);
                             daily_commission += commission;
                             daily_traded_notional += notional;
+                            // With execution lag the fill normally lands on the bar after the
+                            // signal; anything later means the order waited out a halt.
+                            if day_idx > entry.signal_day_idx + 1 {
+                                n_deferred_entry_fills += 1;
+                            }
 
                             positions.insert(
                                 entry.symbol.clone(),
@@ -411,6 +489,11 @@ pub fn run_backtest(
                                     last_mark_price: raw_close,
                                     collateral,
                                     cum_borrow_cost: 0.0,
+                                    borrow_rate_annual: latest_borrow_rate
+                                        .get(&entry.symbol)
+                                        .copied()
+                                        .unwrap_or(config.short_borrow_rate_annual),
+                                    stale_bars: 0,
                                 },
                             );
 
@@ -438,10 +521,24 @@ pub fn run_backtest(
             }
         }
 
-        // 6. Mark all open positions to market at today's close.
+        // 6. Advance the known per-symbol borrow rates, then mark all open positions to market
+        //    at today's close. A position without a tradable bar today keeps its previous mark
+        //    and its stale streak grows, so the stale NAV risk is visible in the equity curve.
+        for (sym, q) in day_quotes.iter() {
+            if let Some(br) = q.borrow_rate_annual {
+                latest_borrow_rate.insert(sym.clone(), br);
+            }
+        }
         for (sym, pos) in positions.iter_mut() {
-            if let Some(q) = day_quotes.get(sym) {
-                pos.last_mark_price = q.close;
+            if let Some(&br) = latest_borrow_rate.get(sym) {
+                pos.borrow_rate_annual = br;
+            }
+            match day_quotes.get(sym) {
+                Some(q) => {
+                    pos.last_mark_price = q.close;
+                    pos.stale_bars = if q.is_tradable() { 0 } else { pos.stale_bars + 1 };
+                }
+                None => pos.stale_bars += 1,
             }
         }
 
@@ -456,8 +553,20 @@ pub fn run_backtest(
         }
         if !breached_shorts.is_empty() {
             if !config.execution_lag {
-                // Immediate liquidation at current close when execution_lag == false.
+                // Immediate liquidation at current close when execution_lag == false. A cover
+                // cannot fill on a halted bar either: it is queued for the next tradable one
+                // (involuntary, so never cancelled by a later book).
                 for sym in breached_shorts {
+                    let tradable_now = day_quotes
+                        .get(&sym)
+                        .map_or(false, |q| q.is_tradable());
+                    if !tradable_now {
+                        pending_exits.entry(sym).or_insert_with(|| PendingExit {
+                            signal_date: date.clone(),
+                            reason: TradeReason::MarginCall,
+                        });
+                        continue;
+                    }
                     if let Some(pos) = positions.remove(&sym) {
                         // Forced same-bar liquidation also pays adverse slippage on the cover.
                         let px = slip_fill(pos.last_mark_price, slip_rate, pos.side == Side::Short);
@@ -497,8 +606,9 @@ pub fn run_backtest(
         // 8. If execution_lag == true, observe today's signals at bar `t` close for `t+1` execution.
         if config.execution_lag {
             if let Some(day_sigs) = signals_by_date.get(date) {
-                enqueue_signals(
+                n_expired_entries += enqueue_signals(
                     date,
+                    day_idx,
                     day_sigs,
                     config.signal_mode,
                     &positions,
@@ -603,6 +713,7 @@ pub fn run_backtest(
             daily_borrow_cost,
             daily_cash_interest,
             daily_traded_notional,
+            stale_mark_positions: positions.values().filter(|p| p.stale_bars > 0).count(),
         });
 
         if config.record_daily_positions {
@@ -625,13 +736,15 @@ pub fn run_backtest(
         .map(|pos| snapshot_position(pos, &final_date, final_day_idx, final_equity))
         .collect();
 
-    let (metrics, monthly_returns, annual_breakdown, ic_series) = compute_metrics(
+    let (mut metrics, monthly_returns, annual_breakdown, ic_series) = compute_metrics(
         config.initial_cash,
         &equity_curve,
         &daily_rf_rates,
         &trades,
         predictions,
     );
+    metrics.deferred_entry_fills = n_deferred_entry_fills;
+    metrics.expired_entries = n_expired_entries;
 
     Ok(BacktestResult {
         metadata,
@@ -647,14 +760,20 @@ pub fn run_backtest(
     })
 }
 
+/// Turn one day's signals into pending exits / entries. The newest instruction always
+/// supersedes older queued orders for the same symbol. Returns how many queued entry orders
+/// were dropped because the latest instruction no longer wants them.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_signals(
     signal_date: &str,
+    day_idx: usize,
     day_sigs: &[&SignalRow],
     mode: SignalMode,
     positions: &BTreeMap<String, OpenPosition>,
     pending_exits: &mut BTreeMap<String, PendingExit>,
-    pending_entries: &mut Vec<PendingEntry>,
-) {
+    pending_entries: &mut BTreeMap<String, PendingEntry>,
+) -> usize {
+    let mut dropped_entries = 0_usize;
     match mode {
         SignalMode::TargetBook => {
             // Build desired target book: symbol -> (Side, score).
@@ -674,10 +793,15 @@ fn enqueue_signals(
                 }
             }
 
-            // Any open position not in desired book (or flipped side) gets a full exit.
+            // The latest book supersedes every earlier instruction for each open position:
+            //  * not in the book (or an explicit Exit)  -> full exit, any queued order is dropped
+            //  * in the book on the other side          -> flip
+            //  * in the book on the same side           -> keep holding; a voluntary exit left
+            //    pending by an earlier book (e.g. unexecuted because of a halt) is cancelled.
             for (sym, pos) in positions {
                 match desired.get(sym.as_str()) {
                     None => {
+                        dropped_entries += pending_entries.remove(sym).iter().count();
                         pending_exits
                             .entry(sym.clone())
                             .or_insert_with(|| PendingExit {
@@ -693,28 +817,41 @@ fn enqueue_signals(
                                 reason: TradeReason::SideFlip,
                             },
                         );
-                        pending_entries.push(PendingEntry {
-                            symbol: sym.clone(),
-                            side: target_side,
-                            signal_date: signal_date.to_string(),
-                            score,
-                        });
+                        pending_entries.insert(
+                            sym.clone(),
+                            PendingEntry {
+                                symbol: sym.clone(),
+                                side: target_side,
+                                signal_date: signal_date.to_string(),
+                                score,
+                                signal_day_idx: day_idx,
+                            },
+                        );
                     }
                     Some(_) => {
                         // Already held on same side: all-or-nothing rule means hold untouched.
+                        cancel_voluntary_exit(pending_exits, sym);
                     }
                 }
             }
 
-            // Queue new entries for symbols not currently held.
+            // Queue new entries for symbols not currently held (one order per symbol, newest
+            // instruction wins). Orders for names the latest book no longer wants are dropped.
+            let queued_before_drop = pending_entries.len();
+            pending_entries.retain(|sym, _| desired.contains_key(sym.as_str()));
+            dropped_entries += queued_before_drop - pending_entries.len();
             for (sym, (side, score)) in desired {
                 if !positions.contains_key(sym) {
-                    pending_entries.push(PendingEntry {
-                        symbol: sym.to_string(),
-                        side,
-                        signal_date: signal_date.to_string(),
-                        score,
-                    });
+                    pending_entries.insert(
+                        sym.to_string(),
+                        PendingEntry {
+                            symbol: sym.to_string(),
+                            side,
+                            signal_date: signal_date.to_string(),
+                            score,
+                            signal_day_idx: day_idx,
+                        },
+                    );
                 }
             }
         }
@@ -722,6 +859,9 @@ fn enqueue_signals(
             for sig in day_sigs {
                 match sig.action {
                     SignalAction::Exit => {
+                        // An explicit exit also drops any queued entry for the name.
+                        dropped_entries += pending_entries.remove(&sig.symbol).iter().count();
+                        pending_entries.remove(&sig.symbol);
                         if positions.contains_key(&sig.symbol) {
                             pending_exits
                                 .entry(sig.symbol.clone())
@@ -746,27 +886,40 @@ fn enqueue_signals(
                                         reason: TradeReason::SideFlip,
                                     },
                                 );
-                                pending_entries.push(PendingEntry {
+                                pending_entries.insert(
+                                    sig.symbol.clone(),
+                                    PendingEntry {
+                                        symbol: sig.symbol.clone(),
+                                        side: target_side,
+                                        signal_date: signal_date.to_string(),
+                                        score: sig.score,
+                                        signal_day_idx: day_idx,
+                                    },
+                                );
+                            } else {
+                                // Same side already open -> no partial/incremental rebalance, and
+                                // the newest instruction keeps the position: cancel a pending
+                                // voluntary exit.
+                                cancel_voluntary_exit(pending_exits, &sig.symbol);
+                            }
+                        } else {
+                            pending_entries.insert(
+                                sig.symbol.clone(),
+                                PendingEntry {
                                     symbol: sig.symbol.clone(),
                                     side: target_side,
                                     signal_date: signal_date.to_string(),
                                     score: sig.score,
-                                });
-                            }
-                            // Same side already open -> no partial/incremental rebalance.
-                        } else {
-                            pending_entries.push(PendingEntry {
-                                symbol: sig.symbol.clone(),
-                                side: target_side,
-                                signal_date: signal_date.to_string(),
-                                score: sig.score,
-                            });
+                                    signal_day_idx: day_idx,
+                                },
+                            );
                         }
                     }
                 }
             }
         }
     }
+    dropped_entries
 }
 
 /// Adverse constant-slippage fill price relative to the bar close.
@@ -914,5 +1067,11 @@ fn snapshot_position(
         margin_ratio: pos.isolated_margin_ratio(),
         weight,
         holding_days: day_idx.saturating_sub(pos.entry_day_idx) as u32,
+        stale_mark_days: pos.stale_bars,
+        borrow_rate_annual: if pos.side == Side::Short {
+            Some(pos.borrow_rate_annual)
+        } else {
+            None
+        },
     }
 }

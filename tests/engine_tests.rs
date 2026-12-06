@@ -55,6 +55,24 @@ fn bar(date: &str, symbol: &str, close: f64) -> PriceBar {
         close,
         is_delist_day: false,
         delist_return: None,
+        volume: None,
+        borrow_rate_annual: None,
+    }
+}
+
+/// Bar with an explicit traded volume; `0.0` marks a halt / stale print.
+fn bar_vol(date: &str, symbol: &str, close: f64, volume: f64) -> PriceBar {
+    PriceBar {
+        volume: Some(volume),
+        ..bar(date, symbol, close)
+    }
+}
+
+/// Bar carrying an annualized short-borrow fee effective from this date.
+fn bar_borrow(date: &str, symbol: &str, close: f64, borrow_rate_annual: f64) -> PriceBar {
+    PriceBar {
+        borrow_rate_annual: Some(borrow_rate_annual),
+        ..bar(date, symbol, close)
     }
 }
 
@@ -536,4 +554,333 @@ fn test_zero_spendable_cash_guard_does_not_open_negative_cash_entries() {
     // MEME entered on d1, exited on d3 at $35 -> cash is negative (-15_000), so SAFE must NOT enter!
     assert!(!res.trades.iter().any(|t| t.symbol == "SAFE"));
     assert!(res.metrics.final_equity.is_finite());
+}
+
+fn mechanics_cfg(target_positions: usize) -> BacktestConfig {
+    let mut cfg = BacktestConfig::new(target_positions);
+    cfg.initial_cash = 100_000.0;
+    cfg.commission_bps = 0.0;
+    cfg.slippage_bps = 0.0;
+    cfg
+}
+
+#[test]
+fn test_zero_volume_bar_blocks_fills_and_defers_orders() {
+    // AAA is halted (volume 0) on d1 and d4. The long signalled on d0 cannot fill on d1 and
+    // fills on the next tradable bar instead; the exit signalled on d3 cannot fill on d4 either.
+    // While the position has no tradable bar it is reported as a stale mark.
+    let mut bars = Vec::new();
+    for (d, close, vol) in [
+        ("2024-01-02", 100.0, 1_000.0),
+        ("2024-01-03", 100.0, 0.0),
+        ("2024-01-04", 110.0, 1_000.0),
+        ("2024-01-05", 110.0, 1_000.0),
+        ("2024-01-08", 110.0, 0.0),
+        ("2024-01-09", 120.0, 1_000.0),
+    ] {
+        bars.push(bar_vol(d, "AAA", close, vol));
+    }
+    let signals = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-05", "AAA", SignalAction::Exit, 0.0),
+    ];
+
+    let res = run_backtest(&mechanics_cfg(1), meta("halt_defers"), &bars, &signals, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 2);
+    assert_eq!(res.trades[0].action, TradeAction::Enter);
+    assert_eq!(res.trades[0].exec_date, "2024-01-04", "no fill on the halted d1 bar");
+    assert!((res.trades[0].price - 110.0).abs() < 1e-12);
+    assert_eq!(res.trades[1].action, TradeAction::Exit);
+    assert_eq!(res.trades[1].exec_date, "2024-01-09", "no fill on the halted d4 bar");
+    assert!((res.trades[1].price - 120.0).abs() < 1e-12);
+    assert_eq!(res.metrics.deferred_entry_fills, 1);
+    assert_eq!(res.metrics.expired_entries, 0);
+    let stale: Vec<usize> = res.equity_curve.iter().map(|p| p.stale_mark_positions).collect();
+    assert_eq!(stale, vec![0, 0, 0, 0, 1, 0]);
+    assert!((res.metrics.final_equity - 100_000.0 * 120.0 / 110.0).abs() < 1e-6);
+
+    // The new diagnostics are part of the exported tables.
+    let tmp = TempDirGuard::new("stale_export");
+    let csv_dir = tmp.path().join("csv_out");
+    export_run_csv(&res, &csv_dir).unwrap();
+    let equity_csv = std::fs::read_to_string(csv_dir.join("equity_curve.csv")).unwrap();
+    assert!(equity_csv.lines().next().unwrap().ends_with("stale_mark_positions"));
+    let positions_csv = std::fs::read_to_string(csv_dir.join("final_positions.csv")).unwrap();
+    assert!(positions_csv.lines().next().unwrap().ends_with("stale_mark_days,borrow_rate_annual"));
+}
+
+#[test]
+fn test_halted_entry_expires_after_ttl_unless_filled() {
+    // AAA is halted from d1 through d6 and trades again on d7.
+    let dates = [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+        "2024-01-05",
+        "2024-01-08",
+        "2024-01-09",
+        "2024-01-10",
+        "2024-01-11",
+    ];
+    let bars: Vec<PriceBar> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            let vol = if (1..=6).contains(&i) { 0.0 } else { 1_000.0 };
+            bar_vol(d, "AAA", 100.0, vol)
+        })
+        .collect();
+    let signals = vec![sig("2024-01-02", "AAA", SignalAction::Long, 1.0)];
+    let mk = |ttl: usize| {
+        let mut cfg = mechanics_cfg(1);
+        cfg.entry_ttl_days = ttl;
+        cfg
+    };
+
+    // Default TTL 5: the order waits on d1..d5, expires unfilled on d6 and never fills.
+    let res = run_backtest(&mk(5), meta("ttl_default"), &bars, &signals, &[], &[]).unwrap();
+    assert!(res.trades.is_empty());
+    assert_eq!(res.metrics.deferred_entry_fills, 0);
+    assert_eq!(res.metrics.expired_entries, 1);
+
+    // TTL 6 keeps the order alive through d6; it fills on the first tradable bar, d7.
+    let res = run_backtest(&mk(6), meta("ttl_6"), &bars, &signals, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 1);
+    assert_eq!(res.trades[0].exec_date, "2024-01-11");
+    assert_eq!(res.metrics.deferred_entry_fills, 1);
+    assert_eq!(res.metrics.expired_entries, 0);
+
+    // TTL 0 restores the legacy behaviour: an order that cannot fill on its execution bar is
+    // dropped at once.
+    let res = run_backtest(&mk(0), meta("ttl_0"), &bars, &signals, &[], &[]).unwrap();
+    assert!(res.trades.is_empty());
+    assert_eq!(res.metrics.deferred_entry_fills, 0);
+    assert_eq!(res.metrics.expired_entries, 1);
+}
+
+#[test]
+fn test_latest_instruction_drops_halted_entry() {
+    // AAA is halted on d1. The instruction published on d1 no longer wants AAA, so its waiting
+    // order is dropped and must not fill when AAA trades again on d2.
+    let bars = vec![
+        bar_vol("2024-01-02", "AAA", 100.0, 1_000.0),
+        bar_vol("2024-01-03", "AAA", 100.0, 0.0),
+        bar_vol("2024-01-04", "AAA", 100.0, 1_000.0),
+        bar("2024-01-02", "BBB", 50.0),
+        bar("2024-01-03", "BBB", 50.0),
+        bar("2024-01-04", "BBB", 50.0),
+    ];
+
+    // Target-book mode: the newest book only holds BBB.
+    let mut cfg = mechanics_cfg(2);
+    cfg.signal_mode = SignalMode::TargetBook;
+    let book = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-02", "BBB", SignalAction::Long, 1.0),
+        sig("2024-01-03", "BBB", SignalAction::Long, 1.0),
+    ];
+    let res = run_backtest(&cfg, meta("book_drops_halted"), &bars, &book, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 1);
+    assert_eq!(res.trades[0].symbol, "BBB");
+    assert_eq!(res.metrics.expired_entries, 1);
+
+    // Events mode: an explicit Exit cancels the queued entry of a name not held yet.
+    cfg.signal_mode = SignalMode::Events;
+    let events = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-03", "BBB", SignalAction::Long, 1.0),
+        sig("2024-01-03", "AAA", SignalAction::Exit, 0.0),
+    ];
+    let res = run_backtest(&cfg, meta("exit_cancels_halted"), &bars, &events, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 1);
+    assert_eq!(res.trades[0].symbol, "BBB");
+    assert_eq!(res.metrics.expired_entries, 1);
+}
+
+#[test]
+fn test_same_side_reinclusion_cancels_stale_voluntary_exit() {
+    // AAA is halted on d3. The exit signalled on d2 cannot fill there; a same-side instruction
+    // on d3 (the latest word: keep holding) cancels it. Without that instruction the stale exit
+    // still executes on the next tradable bar.
+    let mut bars = vec![
+        bar_vol("2024-01-02", "AAA", 100.0, 1_000.0),
+        bar_vol("2024-01-03", "AAA", 100.0, 1_000.0),
+        bar_vol("2024-01-04", "AAA", 100.0, 1_000.0),
+        bar_vol("2024-01-05", "AAA", 100.0, 0.0),
+        bar_vol("2024-01-08", "AAA", 100.0, 1_000.0),
+    ];
+    for d in ["2024-01-02", "2024-01-03", "2024-01-04", "2024-01-05", "2024-01-08"] {
+        bars.push(bar(d, "BBB", 50.0));
+    }
+
+    // Events mode.
+    let mut cfg = mechanics_cfg(2);
+    cfg.signal_mode = SignalMode::Events;
+    let events = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-04", "AAA", SignalAction::Exit, 0.0),
+        sig("2024-01-05", "AAA", SignalAction::Long, 1.0),
+    ];
+    let res = run_backtest(&cfg, meta("stale_exit_cancelled"), &bars, &events, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 1, "the halted exit must be cancelled, not executed on d4");
+    assert_eq!(res.final_positions.len(), 1);
+    assert_eq!(res.final_positions[0].symbol, "AAA");
+
+    let events = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-04", "AAA", SignalAction::Exit, 0.0),
+    ];
+    let res = run_backtest(&cfg, meta("stale_exit_runs"), &bars, &events, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 2);
+    assert_eq!(res.trades[1].exec_date, "2024-01-08");
+
+    // Target-book mode: the d2 book drops AAA, the d3 book puts it back on the same side.
+    cfg.signal_mode = SignalMode::TargetBook;
+    let book = vec![
+        sig("2024-01-02", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-04", "BBB", SignalAction::Long, 1.0),
+        sig("2024-01-05", "AAA", SignalAction::Long, 1.0),
+        sig("2024-01-05", "BBB", SignalAction::Long, 1.0),
+    ];
+    let res = run_backtest(&cfg, meta("book_reincludes"), &bars, &book, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 2, "only the two entries; the halted exit is cancelled");
+    assert_eq!(res.final_positions.len(), 2);
+}
+
+#[test]
+fn test_margin_call_cover_survives_halt_and_same_side_signal() {
+    // Short SQUEEZE breaches maintenance margin on d2 (100 -> 250) while halted on d2 and d3.
+    // A same-side signal on d2/d3 must not cancel the involuntary cover; it fills on d4.
+    let mut bars = Vec::new();
+    for (d, close, vol) in [
+        ("2024-01-02", 100.0, 1_000.0),
+        ("2024-01-03", 100.0, 1_000.0),
+        ("2024-01-04", 250.0, 0.0),
+        ("2024-01-05", 250.0, 0.0),
+        ("2024-01-08", 250.0, 1_000.0),
+    ] {
+        bars.push(bar_vol(d, "SQUEEZE", close, vol));
+    }
+    let signals = vec![
+        sig("2024-01-02", "SQUEEZE", SignalAction::Short, -1.0),
+        sig("2024-01-04", "SQUEEZE", SignalAction::Short, -1.0),
+        sig("2024-01-05", "SQUEEZE", SignalAction::Short, -1.0),
+    ];
+
+    for execution_lag in [true, false] {
+        let mut cfg = mechanics_cfg(1);
+        cfg.execution_lag = execution_lag;
+        cfg.signal_mode = SignalMode::Events;
+        let res = run_backtest(&cfg, meta("margin_cover_halt"), &bars, &signals, &[], &[]).unwrap();
+        assert_eq!(res.metrics.margin_calls, 1);
+        let mc = res
+            .trades
+            .iter()
+            .find(|t| t.reason == TradeReason::MarginCall)
+            .expect("margin call cover");
+        assert_eq!(mc.exec_date, "2024-01-08", "execution_lag={execution_lag}");
+        assert!((mc.price - 250.0).abs() < 1e-12);
+        assert!(res.trades.iter().filter(|t| t.action == TradeAction::Enter).count() == 1);
+    }
+}
+
+#[test]
+fn test_per_symbol_borrow_rate_column_without_lookahead() {
+    // AAA publishes borrow_rate_annual = 0.504 (0.2%/day) only from d3 onwards. A short entered
+    // on d1 is charged the config rate until a bar publishes the symbol rate, then that rate; a
+    // fee never uses a rate published later than the previous bar.
+    let dates = [
+        "2024-01-02",
+        "2024-01-03",
+        "2024-01-04",
+        "2024-01-05",
+        "2024-01-08",
+    ];
+    let bars: Vec<PriceBar> = dates
+        .iter()
+        .enumerate()
+        .map(|(i, d)| {
+            if i >= 3 {
+                bar_borrow(d, "AAA", 100.0, 0.504)
+            } else {
+                bar(d, "AAA", 100.0)
+            }
+        })
+        .collect();
+    let signals = vec![sig("2024-01-02", "AAA", SignalAction::Short, -1.0)];
+
+    let mut cfg = mechanics_cfg(1);
+    let res = run_backtest(&cfg, meta("borrow_column"), &bars, &signals, &[], &[]).unwrap();
+    // $100k short entered on d1; the symbol rate is known after the d3 close, so only the d4
+    // accrual is charged.
+    assert!((res.metrics.total_borrow_cost - 100_000.0 * 0.504 / 252.0).abs() < 1e-6);
+    assert_eq!(res.final_positions.len(), 1);
+    assert_eq!(res.final_positions[0].borrow_rate_annual, Some(0.504));
+    assert_eq!(res.final_positions[0].stale_mark_days, 0);
+
+    // A blanket config rate applies until the bar rate replaces it.
+    cfg.short_borrow_rate_annual = 0.252; // 0.1%/day
+    let res = run_backtest(&cfg, meta("borrow_column_default"), &bars, &signals, &[], &[]).unwrap();
+    // d2 and d3 at the config rate ($100 each), d4 at the symbol rate ($200).
+    assert!((res.metrics.total_borrow_cost - 400.0).abs() < 1e-6);
+}
+
+#[test]
+fn test_explicit_delist_return_settles_symmetrically_for_long_and_short() {
+    // DEAD's last bar carries an explicit -100% terminal payout (bankruptcy-like settlement).
+    let mut bars = vec![
+        bar("2024-01-02", "DEAD", 20.0),
+        bar("2024-01-02", "ALIVE", 100.0),
+        bar("2024-01-03", "DEAD", 20.0),
+        bar("2024-01-03", "ALIVE", 100.0),
+        // DEAD missing on d2 and never returns -> delisted!
+        bar("2024-01-04", "ALIVE", 100.0),
+    ];
+    bars[2].delist_return = Some(-1.0);
+    let mut cfg = mechanics_cfg(2);
+    cfg.signal_mode = SignalMode::Events;
+
+    let long = vec![
+        sig("2024-01-02", "DEAD", SignalAction::Long, 1.0),
+        sig("2024-01-02", "ALIVE", SignalAction::Long, 1.0),
+    ];
+    let res = run_backtest(&cfg, meta("delist_short_long"), &bars, &long, &[], &[]).unwrap();
+    assert_eq!(res.metrics.delisting_events, 1);
+    assert!((res.metrics.final_equity - 50_000.0).abs() < 1e-4, "the $50k long is written off entirely");
+
+    // The mirror short gains exactly what the long loses: +$50k on a $50k collateral.
+    let short = vec![
+        sig("2024-01-02", "DEAD", SignalAction::Short, -1.0),
+        sig("2024-01-02", "ALIVE", SignalAction::Long, 1.0),
+    ];
+    let res = run_backtest(&cfg, meta("delist_short_short"), &bars, &short, &[], &[]).unwrap();
+    assert_eq!(res.metrics.delisting_events, 1);
+    let dl = res
+        .trades
+        .iter()
+        .find(|t| t.reason == TradeReason::Delist)
+        .unwrap();
+    assert_eq!(dl.side, Side::Short);
+    assert!((dl.price - 0.0).abs() < 1e-12);
+    assert!((res.metrics.final_equity - 150_000.0).abs() < 1e-4);
+}
+
+#[test]
+fn test_bars_csv_optional_volume_and_borrow_columns_load() {
+    let tmp = TempDirGuard::new("bars_optional_cols");
+    let bars_csv = tmp.path().join("bars.csv");
+    std::fs::write(
+        &bars_csv,
+        "date,symbol,close,volume,borrow_rate_annual\n\
+         2024-01-02,AAA,100,1000,\n\
+         2024-01-03,AAA,100,0,\n\
+         2024-01-04,BBB,50,,0.05\n",
+    )
+    .unwrap();
+    let bars = load_bars(&bars_csv).unwrap();
+    assert_eq!(bars[0].volume, Some(1000.0));
+    assert_eq!(bars[0].borrow_rate_annual, None);
+    assert_eq!(bars[1].volume, Some(0.0));
+    assert_eq!(bars[2].volume, None);
+    assert_eq!(bars[2].borrow_rate_annual, Some(0.05));
 }

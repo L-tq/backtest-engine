@@ -179,6 +179,7 @@ pub fn equity_curve_to_csv(rows: &[EquityPoint]) -> Result<String, String> {
         "daily_borrow_cost",
         "daily_cash_interest",
         "daily_traded_notional",
+        "stale_mark_positions",
     ])
     .map_err(|e| format!("csv header: {e}"))?;
     for r in rows {
@@ -204,6 +205,7 @@ pub fn equity_curve_to_csv(rows: &[EquityPoint]) -> Result<String, String> {
             r.daily_borrow_cost.to_string(),
             r.daily_cash_interest.to_string(),
             r.daily_traded_notional.to_string(),
+            r.stale_mark_positions.to_string(),
         ])
         .map_err(|e| format!("csv row: {e}"))?;
     }
@@ -272,6 +274,8 @@ pub fn positions_to_csv(rows: &[PositionSnapshot]) -> Result<String, String> {
         "margin_ratio",
         "weight",
         "holding_days",
+        "stale_mark_days",
+        "borrow_rate_annual",
     ])
     .map_err(|e| format!("csv header: {e}"))?;
     for p in rows {
@@ -290,6 +294,8 @@ pub fn positions_to_csv(rows: &[PositionSnapshot]) -> Result<String, String> {
             p.margin_ratio.map(|v| v.to_string()).unwrap_or_default(),
             p.weight.to_string(),
             p.holding_days.to_string(),
+            p.stale_mark_days.to_string(),
+            p.borrow_rate_annual.map(|v| v.to_string()).unwrap_or_default(),
         ])
         .map_err(|e| format!("csv row: {e}"))?;
     }
@@ -339,6 +345,7 @@ fn equity_to_batch(rows: &[EquityPoint]) -> Result<RecordBatch, String> {
         Field::new("daily_borrow_cost", DataType::Float64, false),
         Field::new("daily_cash_interest", DataType::Float64, false),
         Field::new("daily_traded_notional", DataType::Float64, false),
+        Field::new("stale_mark_positions", DataType::UInt32, false),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.date.as_str()))),
@@ -362,6 +369,7 @@ fn equity_to_batch(rows: &[EquityPoint]) -> Result<RecordBatch, String> {
         Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.daily_borrow_cost))),
         Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.daily_cash_interest))),
         Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.daily_traded_notional))),
+        Arc::new(UInt32Array::from_iter_values(rows.iter().map(|r| r.stale_mark_positions as u32))),
     ];
     RecordBatch::try_new(schema, cols).map_err(|e| format!("equity RecordBatch: {e}"))
 }
@@ -420,6 +428,8 @@ fn positions_to_batch(rows: &[PositionSnapshot]) -> Result<RecordBatch, String> 
         Field::new("margin_ratio", DataType::Float64, true),
         Field::new("weight", DataType::Float64, false),
         Field::new("holding_days", DataType::UInt32, false),
+        Field::new("stale_mark_days", DataType::UInt32, false),
+        Field::new("borrow_rate_annual", DataType::Float64, true),
     ]));
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(rows.iter().map(|p| p.date.as_str()))),
@@ -436,6 +446,8 @@ fn positions_to_batch(rows: &[PositionSnapshot]) -> Result<RecordBatch, String> 
         Arc::new(Float64Array::from_iter(rows.iter().map(|p| p.margin_ratio))),
         Arc::new(Float64Array::from_iter_values(rows.iter().map(|p| p.weight))),
         Arc::new(UInt32Array::from_iter_values(rows.iter().map(|p| p.holding_days))),
+        Arc::new(UInt32Array::from_iter_values(rows.iter().map(|p| p.stale_mark_days))),
+        Arc::new(Float64Array::from_iter(rows.iter().map(|p| p.borrow_rate_annual))),
     ];
     RecordBatch::try_new(schema, cols).map_err(|e| format!("positions RecordBatch: {e}"))
 }
