@@ -303,13 +303,12 @@ fn test_isolated_short_maintenance_margin_call() {
 
 #[test]
 fn test_delist_haircut_default_full_writeoff_and_explicit_payout() {
-    // DEAD disappears after d1 (delisted on d2). With default delist_haircut=1.00, long loses 100%.
-    let bars = vec![
+    // An absent print must not trigger any payout.
+    let mut bars = vec![
         bar("2024-01-02", "DEAD", 20.0),
         bar("2024-01-02", "ALIVE", 100.0),
         bar("2024-01-03", "DEAD", 20.0),
         bar("2024-01-03", "ALIVE", 100.0),
-        // DEAD missing on d2 and never returns -> delisted!
         bar("2024-01-04", "ALIVE", 100.0),
     ];
     let signals = vec![
@@ -323,6 +322,13 @@ fn test_delist_haircut_default_full_writeoff_and_explicit_payout() {
     cfg.slippage_bps = 0.0; // Delist payouts are never slipped, but entries in this test are exact-arithmetic.
     cfg.delist_haircut = 1.00;
     cfg.signal_mode = SignalMode::Events;
+
+    let missing = run_backtest(&cfg, meta("missing"), &bars, &signals, &[], &[]).unwrap();
+    assert_eq!(missing.metrics.delisting_events, 0);
+    assert!((missing.metrics.final_equity - 100_000.0).abs() < 1e-4);
+    let mut terminal = bar("2024-01-04", "DEAD", 20.0);
+    terminal.is_delist_day = true;
+    bars.push(terminal);
 
     let res = run_backtest(&cfg, meta("delist_full"), &bars, &signals, &[], &[]).unwrap();
     assert_eq!(res.metrics.delisting_events, 1);
@@ -338,8 +344,7 @@ fn test_delist_haircut_default_full_writeoff_and_explicit_payout() {
 
     // Now test explicit M&A buyout payout (+25%) on bar delist_return
     let mut bars_ma = bars.clone();
-    bars_ma[2].is_delist_day = false;
-    bars_ma[2].delist_return = Some(0.25);
+    bars_ma.last_mut().unwrap().delist_return = Some(0.25);
     let res_ma = run_backtest(&cfg, meta("delist_ma"), &bars_ma, &signals, &[], &[]).unwrap();
     assert_eq!(res_ma.metrics.delisting_events, 1);
     assert!((res_ma.metrics.final_equity - 112_500.0).abs() < 1e-4);
@@ -833,10 +838,12 @@ fn test_explicit_delist_return_settles_symmetrically_for_long_and_short() {
         bar("2024-01-02", "ALIVE", 100.0),
         bar("2024-01-03", "DEAD", 20.0),
         bar("2024-01-03", "ALIVE", 100.0),
-        // DEAD missing on d2 and never returns -> delisted!
         bar("2024-01-04", "ALIVE", 100.0),
     ];
-    bars[2].delist_return = Some(-1.0);
+    let mut terminal = bar("2024-01-04", "DEAD", 20.0);
+    terminal.is_delist_day = true;
+    terminal.delist_return = Some(-1.0);
+    bars.push(terminal);
     let mut cfg = mechanics_cfg(2);
     cfg.signal_mode = SignalMode::Events;
 

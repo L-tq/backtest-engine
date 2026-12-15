@@ -125,11 +125,9 @@ pub fn run_backtest(
         return Err("bars input is empty".to_string());
     }
 
-    // Index bars by date and track each symbol's final observed date, last delist_return and
-    // latest per-symbol borrow rate.
+    // Missing bars are suspensions or missing data. Only an explicit dated
+    // terminal quote can close an open position.
     let mut bars_by_date: BTreeMap<String, AHashMap<String, BarQuote>> = BTreeMap::new();
-    let mut last_date_by_symbol: AHashMap<String, String> = AHashMap::new();
-    let mut last_delist_ret_by_symbol: AHashMap<String, f64> = AHashMap::new();
     // Latest per-symbol borrow rate seen so far, advanced bar by bar so that a fee charged on a
     // day only uses rates published on earlier bars (never the last rate of the whole file).
     let mut latest_borrow_rate: AHashMap<String, f64> = AHashMap::new();
@@ -156,15 +154,6 @@ pub fn run_backtest(
             volume: bar.volume.filter(|v| v.is_finite()),
             borrow_rate_annual: bar.borrow_rate_annual.filter(|v| v.is_finite() && *v >= 0.0),
         };
-        let entry = last_date_by_symbol
-            .entry(bar.symbol.clone())
-            .or_insert_with(|| bar.date.clone());
-        if bar.date >= *entry {
-            *entry = bar.date.clone();
-            if let Some(dr) = quote.delist_return {
-                last_delist_ret_by_symbol.insert(bar.symbol.clone(), dr);
-            }
-        }
         bars_by_date
             .entry(bar.date.clone())
             .or_default()
@@ -289,23 +278,12 @@ pub fn run_backtest(
 
         // 3. Process delistings on open positions BEFORE normal exits and entries.
         let mut delist_symbols: Vec<(String, f64)> = Vec::new();
-        for (sym, pos) in &positions {
+        for sym in positions.keys() {
             if let Some(q) = day_quotes.get(sym) {
                 if q.is_delist_day {
                     let exit_px = resolve_delist_price(
                         q.close,
                         q.delist_return,
-                        config.use_bar_delist_return,
-                        config.delist_haircut,
-                    );
-                    delist_symbols.push((sym.clone(), exit_px));
-                }
-            } else if let Some(last_dt) = last_date_by_symbol.get(sym) {
-                if date > last_dt {
-                    let dr = last_delist_ret_by_symbol.get(sym).copied();
-                    let exit_px = resolve_delist_price(
-                        pos.last_mark_price,
-                        dr,
                         config.use_bar_delist_return,
                         config.delist_haircut,
                     );
