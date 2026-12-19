@@ -168,7 +168,16 @@ pub fn run_backtest(
 
     // Index signals by date.
     let mut signals_by_date: AHashMap<String, Vec<&SignalRow>> = AHashMap::new();
+    let mut instructions = std::collections::HashSet::new();
     for sig in signals {
+        if sig.action == SignalAction::HoldLong && !matches!(config.signal_mode, SignalMode::TargetBook) {
+            return Err("hold_long requires target-book mode".into());
+        }
+        if matches!(config.signal_mode, SignalMode::TargetBook)
+            && !instructions.insert((&sig.date, &sig.symbol))
+        {
+            return Err("duplicate target instruction".into());
+        }
         signals_by_date
             .entry(sig.date.clone())
             .or_default()
@@ -398,7 +407,7 @@ pub fn run_backtest(
         }
         if !batch_entries.is_empty() {
             let unfilled_slots = config.target_positions.saturating_sub(positions.len());
-            if unfilled_slots > 0 && spendable_cash > 0.0 {
+            if let Some(size_i) = slot_budget(spendable_cash, config.target_positions, positions.len()) {
                 // Slot priority goes to the highest |score|; one order per symbol is guaranteed
                 // by the pending map.
                 let mut candidates: Vec<PendingEntry> = batch_entries
@@ -414,7 +423,6 @@ pub fn run_backtest(
                 candidates.truncate(unfilled_slots);
 
                 if !candidates.is_empty() {
-                    let size_i = spendable_cash / (unfilled_slots as f64);
                     if size_i > 0.0 && size_i.is_finite() {
                         for entry in candidates {
                             let budget = size_i.min(spendable_cash);
@@ -742,6 +750,13 @@ pub fn run_backtest(
 /// supersedes older queued orders for the same symbol. Returns how many queued entry orders
 /// were dropped because the latest instruction no longer wants them.
 #[allow(clippy::too_many_arguments)]
+fn slot_budget(spendable: f64, capacity: usize, occupied: usize) -> Option<f64> {
+    if occupied >= capacity || !spendable.is_finite() || spendable <= 0.0 {
+        return None;
+    }
+    Some(spendable / (capacity - occupied) as f64)
+}
+
 fn enqueue_signals(
     signal_date: &str,
     day_idx: usize,
@@ -759,6 +774,12 @@ fn enqueue_signals(
             let mut desired: AHashMap<&str, (Side, f64)> = AHashMap::new();
             for sig in day_sigs {
                 match sig.action {
+                    SignalAction::HoldLong => {
+                        dropped_entries += pending_entries.remove(&sig.symbol).iter().count();
+                        if matches!(positions.get(&sig.symbol), Some(pos) if pos.side == Side::Long) {
+                            desired.insert(sig.symbol.as_str(), (Side::Long, sig.score));
+                        }
+                    }
                     SignalAction::Long => {
                         desired.insert(sig.symbol.as_str(), (Side::Long, sig.score));
                     }
@@ -849,6 +870,7 @@ fn enqueue_signals(
                                 });
                         }
                     }
+                    SignalAction::HoldLong => unreachable!("validated before enqueue"),
                     SignalAction::Long | SignalAction::Short => {
                         let target_side = if sig.action == SignalAction::Long {
                             Side::Long

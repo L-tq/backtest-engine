@@ -19,6 +19,7 @@ fn is_parquet(path: &Path) -> bool {
 
 fn parse_action(raw: &str) -> Result<SignalAction, String> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "hold_long" => Ok(SignalAction::HoldLong),
         "long" | "buy" | "enter_long" | "1" | "+1" | "1.0" => Ok(SignalAction::Long),
         "short" | "sell_short" | "enter_short" | "-1" | "-1.0" => Ok(SignalAction::Short),
         "exit" | "flat" | "close" | "0" | "0.0" => Ok(SignalAction::Exit),

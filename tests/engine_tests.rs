@@ -891,3 +891,56 @@ fn test_bars_csv_optional_volume_and_borrow_columns_load() {
     assert_eq!(bars[2].volume, None);
     assert_eq!(bars[2].borrow_rate_annual, Some(0.05));
 }
+
+#[test]
+fn p10_entry_budget_uses_all_empty_slots_and_keeps_held_quantities() {
+    let dates = ["2019-12-30", "2019-12-31", "2020-01-02", "2020-01-03"];
+    let held: Vec<String> = (0..17).map(|i| format!("H{i:02}")).collect();
+    let mut bars = Vec::new();
+    for date in dates {
+        for symbol in &held {
+            bars.push(bar(date, symbol, 100.0));
+        }
+        bars.push(bar(date, "OPEN", 100.0));
+        bars.push(bar_vol(date, "HALT", 100.0, 0.0));
+    }
+    let mut signals = Vec::new();
+    for symbol in &held {
+        signals.push(sig(dates[0], symbol, SignalAction::Long, 3.0));
+        signals.push(sig(dates[1], symbol, SignalAction::Long, 3.0));
+    }
+    signals.push(sig(dates[1], "OPEN", SignalAction::Long, 2.0));
+    signals.push(sig(dates[1], "HALT", SignalAction::Long, 1.0));
+    let mut cfg = BacktestConfig::new(20);
+    cfg.initial_cash = 200_000.0;
+    cfg.commission_bps = 0.0;
+    cfg.slippage_bps = 0.0;
+    cfg.signal_mode = SignalMode::TargetBook;
+    let result = run_backtest(&cfg, meta("p10_empty_slots"), &bars, &signals, &[], &[]).unwrap();
+    assert_eq!(result.trades.len(), 18);
+    assert!(result.trades.iter().all(|fill| (fill.shares - 100.0).abs() < 1e-8));
+    assert_eq!(result.trades.last().unwrap().symbol, "OPEN");
+    assert_eq!(result.trades.last().unwrap().exec_date, dates[2]);
+    assert_eq!(result.final_positions.len(), 18);
+    assert!((result.equity_curve.last().unwrap().spendable_cash - 20_000.0).abs() < 1e-8);
+}
+
+#[test]
+fn hold_long_retains_only_an_actual_long() {
+    let dates = ["2024-01-02", "2024-01-03", "2024-01-04"];
+    let mut bars = vec![];
+    for d in dates {
+        bars.push(bar(d, "A", 100.0));
+        bars.push(bar_vol(d, "B", 90.0, if d == dates[1] { 0.0 } else { 1.0 }));
+    }
+    let orders = [
+        sig(dates[0], "A", SignalAction::Long, 2.0),
+        sig(dates[0], "B", SignalAction::Long, 1.0),
+        sig(dates[1], "A", SignalAction::HoldLong, 1.0),
+        sig(dates[1], "B", SignalAction::HoldLong, 2.0),
+    ];
+    let cfg = BacktestConfig::new(2);
+    let res = run_backtest(&cfg, meta("hold"), &bars, &orders, &[], &[]).unwrap();
+    assert_eq!(res.trades.len(), 1);
+    assert_eq!(res.trades[0].symbol, "A");
+}
